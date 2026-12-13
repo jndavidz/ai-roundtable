@@ -15,7 +15,7 @@ const vm = require('vm');
 
 const ROOT = path.join(__dirname, '..');
 
-function loadBackground({ tabs, sendMessage }) {
+function loadBackground({ tabs, sendMessage, debuggerImpl }) {
   const listeners = { runtimeMessage: [], tabsUpdated: [], tabsRemoved: [] };
   const sandbox = {
     console,
@@ -43,9 +43,26 @@ function loadBackground({ tabs, sendMessage }) {
           remove: async key => delete sandbox.chrome.storage.session._data[key]
         }
       },
+      // Edge sleeping-tabs wake path. Tests that don't touch frozen tabs keep
+      // the no-op defaults.
+      debugger: debuggerImpl || {
+        attach: async () => {},
+        sendCommand: async () => ({}),
+        detach: async () => {}
+      },
       tabs: {
         queryState: tabs,
         query: async () => sandbox.chrome.tabs.queryState,
+        get: async (id) => {
+          const t = sandbox.chrome.tabs.queryState.find(x => x.id === id);
+          if (!t) throw new Error('No tab with id: ' + id);
+          return t;
+        },
+        update: async (id, props) => {
+          const t = sandbox.chrome.tabs.queryState.find(x => x.id === id);
+          if (t && props) Object.assign(t, props);
+          return t;
+        },
         create: async () => ({}),
         sendMessage,
         onUpdated: { addListener: fn => listeners.tabsUpdated.push(fn) },
@@ -112,6 +129,67 @@ const mkTab = (id, url) => ({ id, url, active: true, discarded: false });
     const res = await bg.handleMessage({ type: 'GET_RESPONSE', aiType: 'chatgpt' });
     if (res.content !== '实时的最新回复') throw new Error('live: expected live reply, got ' + res.content);
     if (res.stale) throw new Error('live reply must not be flagged stale');
+  }
+
+  // ---- 4. frozen tab (Edge sleeping tabs): wake via debugger, then live ----
+  {
+    const tab = { id: 9, url: 'https://grok.com/c/abc', active: false, discarded: false, frozen: true };
+    let attaches = 0;
+    let detaches = 0;
+    const bg = loadBackground({
+      tabs: [tab],
+      // A frozen tab never answers: the promise stays pending, exactly like
+      // Chrome/Edge hold messages to a sleeping page.
+      sendMessage: async () => (tab.frozen ? new Promise(() => {}) : { content: '唤醒后的实时回复' }),
+      debuggerImpl: {
+        attach: async () => { attaches++; },
+        sendCommand: async (_target, method) => {
+          if (method === 'Page.setWebLifecycleState') tab.frozen = false;
+          return {};
+        },
+        detach: async () => { detaches++; }
+      }
+    });
+    const res = await bg.handleMessage({ type: 'GET_RESPONSE', aiType: 'grok' });
+    if (attaches !== 1) throw new Error('frozen tab should be woken via debugger, attaches=' + attaches);
+    if (detaches !== 1) throw new Error('debugger must be detached after waking, detaches=' + detaches);
+    if (res.content !== '唤醒后的实时回复') throw new Error('frozen: expected live reply, got ' + res.content);
+    if (res.stale) throw new Error('woken tab reply must not be flagged stale');
+  }
+
+  // ---- 5. debugger unavailable (DevTools attached): activation fallback ----
+  {
+    const activeTab = { id: 1, url: 'https://example.com/', active: true, discarded: false, frozen: false };
+    const frozenTab = { id: 10, url: 'https://grok.com/c/xyz', active: false, discarded: false, frozen: true };
+    const updates = [];
+    const bg = loadBackground({
+      tabs: [activeTab, frozenTab],
+      sendMessage: async () => (frozenTab.frozen ? new Promise(() => {}) : { content: '激活后取到的回复' }),
+      debuggerImpl: {
+        attach: async () => { throw new Error('Another debugger is already attached'); },
+        sendCommand: async () => ({}),
+        detach: async () => {}
+      }
+    });
+    const origUpdate = bg.chrome.tabs.update;
+    bg.chrome.tabs.update = async (id, props) => {
+      updates.push({ id, active: props?.active });
+      if (props?.active) {
+        // Activating a tab unfreezes it in every Chromium build.
+        const t = bg.chrome.tabs.queryState.find(x => x.id === id);
+        if (t) t.frozen = false;
+      }
+      return origUpdate(id, props);
+    };
+    const res = await bg.handleMessage({ type: 'GET_RESPONSE', aiType: 'grok' });
+    if (res.content !== '激活后取到的回复') throw new Error('activation fallback: expected reply, got ' + res.content);
+    if (res.stale) throw new Error('activation fallback reply must not be flagged stale');
+    // The frozen AI tab is activated to wake it, then the previously active
+    // (unrelated) tab is restored so the user's view returns to where it was.
+    if (updates[0]?.id !== 10) throw new Error('expected frozen AI tab to be activated, got ' + JSON.stringify(updates));
+    if (updates[1]?.id !== 1 || updates[1]?.active !== true) {
+      throw new Error('previous active tab should be restored, got ' + JSON.stringify(updates));
+    }
   }
 
   console.log('get-response tests passed');

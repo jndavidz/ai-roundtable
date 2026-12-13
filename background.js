@@ -109,7 +109,7 @@ async function handleMessage(message, sender) {
         // 「不存在」而再建一个(实测 chatgpt/grok 双标签)。
         if (tabId !== null) {
           try {
-            const inputCheck = await chrome.tabs.sendMessage(tabId, { type: 'CHECK_INPUT' });
+            const inputCheck = await sendTabMessage(tabId, { type: 'CHECK_INPUT' });
             if (inputCheck?.ready) {
               await resetEphemeralState(tabId, aiType);
               return { success: true };
@@ -397,7 +397,7 @@ async function resetEphemeralState(tabId, aiType) {
   while (Date.now() < deadline) {
     await sleep(1000);
     try {
-      const ready = await chrome.tabs.sendMessage(tabId, { type: 'CHECK_INPUT' });
+      const ready = await sendTabMessage(tabId, { type: 'CHECK_INPUT' });
       if (ready?.ready) return;
     } catch (err) { /* 重导航中: 重试 */ }
   }
@@ -420,6 +420,7 @@ async function findAITabForReset(aiType) {
     let score = 0;
     if (tab.active) score += 30;
     if (!tab.discarded) score += 10;
+    if (tab.frozen) score -= 20;
     if (tab.id === lastUsedTabIdByAI[aiType]) score += LAST_USED_TAB_BONUS;
     scored.push({ tab, score });
   }
@@ -427,11 +428,110 @@ async function findAITabForReset(aiType) {
   return scored[0]?.tab || null;
 }
 
-async function sendMessageToContentScript(tab, aiType, payload) {
+// Edge's sleeping-tabs feature freezes background tabs. A frozen tab's content
+// script can neither receive extension messages nor be injected — those calls
+// hang instead of erroring (Chrome only freezes under memory pressure, so this
+// stayed invisible before the Edge port). Waking uses the debugger's page
+// lifecycle API, which does not switch tabs; if another debugger (e.g. an open
+// DevTools) already owns the tab, fall back to a brief activation.
+async function ensureTabAwake(tab) {
+  if (!tab || tab.frozen !== true) return;
+  const tabId = tab.id;
+
+  let attached = false;
   try {
-    return await chrome.tabs.sendMessage(tab.id, payload);
+    await withTimeout(chrome.debugger.attach({ tabId }, '1.3'), 4000, 'debugger attach');
+    attached = true;
+    await withTimeout(
+      chrome.debugger.sendCommand({ tabId }, 'Page.setWebLifecycleState', { state: 'active' }),
+      4000, 'Page.setWebLifecycleState'
+    );
   } catch (err) {
-    if (!shouldRetryContentScriptError(err)) throw err;
+    console.log('[AI Panel] debugger wake failed for tab', tabId, err.message);
+  } finally {
+    if (attached) {
+      try { await chrome.debugger.detach({ tabId }); } catch (e) { /* already detached */ }
+    }
+  }
+
+  if (await isTabFrozen(tabId)) await activateTabToWake(tab);
+}
+
+async function isTabFrozen(tabId) {
+  try {
+    const fresh = await chrome.tabs.get(tabId);
+    return fresh?.frozen === true;
+  } catch (err) {
+    return false; // tab gone — let the caller's message fail normally
+  }
+}
+
+async function activateTabToWake(tab) {
+  let previousActiveId = null;
+  try {
+    const [active] = await chrome.tabs.query({ windowId: tab.windowId, active: true });
+    if (active && active.id !== tab.id) previousActiveId = active.id;
+  } catch (err) { /* window gone */ }
+
+  try {
+    await chrome.tabs.update(tab.id, { active: true });
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && await isTabFrozen(tab.id)) {
+      await sleep(150);
+    }
+  } catch (err) {
+    return;
+  } finally {
+    if (previousActiveId !== null) {
+      try { await chrome.tabs.update(previousActiveId, { active: true }); } catch (e) { /* closed */ }
+    }
+  }
+}
+
+// A frozen tab never answers, so bound every content-script round trip: without
+// this, one sleeping tab hangs the whole aggregation (Promise.all) forever.
+const CONTENT_MESSAGE_TIMEOUT_MS = 10000;
+
+function sendTabMessage(tabId, payload) {
+  return withTimeout(
+    chrome.tabs.sendMessage(tabId, payload),
+    CONTENT_MESSAGE_TIMEOUT_MS,
+    'tabs.sendMessage'
+  );
+}
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
+function isTimeoutError(err) {
+  return /timed out|timeout/i.test(err?.message || '');
+}
+
+async function sendMessageToContentScript(tab, aiType, payload) {
+  await ensureTabAwake(tab);
+  try {
+    return await sendTabMessage(tab.id, payload);
+  } catch (err) {
+    const timedOut = isTimeoutError(err);
+    if (!timedOut && !shouldRetryContentScriptError(err)) throw err;
+
+    // The freeze flag we scored may be stale (tab fell asleep milliseconds
+    // ago): wake again and retry the same message before paying for injection.
+    if (timedOut) {
+      await ensureTabAwake({ ...tab, frozen: true });
+      try {
+        return await sendTabMessage(tab.id, payload);
+      } catch (retryErr) {
+        if (!isTimeoutError(retryErr) && !shouldRetryContentScriptError(retryErr)) throw retryErr;
+      }
+    }
 
     console.log('[AI Panel] Content script missing/stale for', aiType, 'injecting into tab:', tab.url);
     await injectContentScripts(tab.id, aiType);
@@ -442,9 +542,9 @@ async function sendMessageToContentScript(tab, aiType, payload) {
     for (let attempt = 1; attempt <= 2; attempt++) {
       await sleep(300 * attempt);
       try {
-        return await chrome.tabs.sendMessage(tab.id, payload);
+        return await sendTabMessage(tab.id, payload);
       } catch (retryErr) {
-        if (!shouldRetryContentScriptError(retryErr)) throw retryErr;
+        if (!isTimeoutError(retryErr) && !shouldRetryContentScriptError(retryErr)) throw retryErr;
       }
     }
     throw new Error(`Content script for ${aiType} did not respond after injection`);
@@ -616,6 +716,9 @@ function scoreAITab(aiType, tab) {
   let score = 0;
   if (tab.active) score += 30;
   if (!tab.discarded) score += 10;
+  // Edge sleeping tabs: prefer an awake tab of the same AI when both exist, so
+  // a wake-up is only paid when no live alternative is available.
+  if (tab.frozen) score -= 20;
   // Recency bonus: full +20 for a tab accessed moments ago, decaying to +0
   // over a 5-minute window. Previously this divided two epoch timestamps
   // (lastAccessed / Date.now()), which is always ≈ 1.0 and gave every tab +20.

@@ -104,6 +104,11 @@ function assert(cond, msg) {
   }));
   assert(fresh > stale, `recently accessed tab must score higher (${fresh} vs ${stale})`);
 
+  // ---- Edge sleeping tabs: an awake twin must be preferred ----
+  const asleep = sandbox.scoreAITab('claude', mkTab({ url: 'https://claude.ai/chat/abc', frozen: true }));
+  const awake = sandbox.scoreAITab('claude', mkTab({ url: 'https://claude.ai/chat/abc', frozen: false }));
+  assert(awake - asleep === 20, `frozen tab should be penalized (awake ${awake} vs frozen ${asleep})`);
+
   // ---- findAITab picks the highest-scoring live tab ----
   // /chat/ (+120) beats /new (+100); active tab is only +30.
   sandbox.chrome.tabs.queryState = [
