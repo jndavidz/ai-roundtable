@@ -19,7 +19,11 @@
 
 **无**。本仓无 `docs/archive/`；历史件出现时在本表登记（只增不改，顶部一行取代指针）。
 
-## 3. 上游（勿动 · 常拉取）
+## 3. 仓根相关文档
+
+- [../ai-roundtable-4persona-debate-plan.md](../ai-roundtable-4persona-debate-plan.md) — 四人格辩论方案（L3 计划）
+
+## 4. 上游（勿动 · 常拉取）
 
 本仓 `docs/` 下**无上游文件**；上游改动集中在**仓根 `README.md`**（唯一被改上游文件，见 `docs/adr/0001`）。
 上游新增 `docs/` 文件时：不在本索引登记为自研，也不本地修改。
