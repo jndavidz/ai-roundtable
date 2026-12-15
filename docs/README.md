@@ -1,11 +1,11 @@
 # ai-roundtable docs/ 文档索引
 
-> **分级**：L2 索引（本仓 `docs/` 唯一入口）｜**更新**：2026-12-13
+> **分级**：L2 索引（本仓 `docs/` 唯一入口）｜**状态**：现行｜**更新**：2026-12-15
 > 分级口径见 `dev: docs/doc-discipline.md`（全局主本）。**新增 / 改名 / 迁移文档 → 同批更新本索引与仓根 `AGENTS.md`**；无 pointer 触达 = 不存在。
 > 条目 = 一句话定位（≤60 字）+ 状态；细节回正文读。
 > **上游文档不改**：本仓是 `axtonliu/ai-roundtable` 的 fork；本地对上游 `README.md` 的改动已登记为 fork 分歧。
 
-**取数与计数**（VERIFIED 2026-12-13）：`find docs -name '*.md' | wc -l` = **4**（本索引 1 + adr 1 + agents 2）
+> 计数用 `python3 /mnt/d/_work/repos/dual-pc-infra/check/doc-checks/check_docs_index.py --repo . --counts`（不手写）。
 
 ## 1. 现行
 

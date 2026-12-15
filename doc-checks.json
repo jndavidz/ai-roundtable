@@ -1,0 +1,4 @@
+{
+  "docs_subdir_allow": ["adr", "agents"],
+  "docs_root_files_allow": ["README.md"]
+}
